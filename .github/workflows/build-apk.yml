@@ -3,6 +3,8 @@ on: [push, workflow_dispatch]
 jobs:
   apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -11,9 +13,67 @@ jobs:
         with: {distribution: temurin, java-version: 17}
       - run: npm install
       - run: npx cap add android
+      - name: Max refresh rate
+        run: |
+          cat > android/app/src/main/java/com/hostelledger/app/MainActivity.java <<'EOF'
+          package com.hostelledger.app;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.Display;
+          import android.view.WindowManager;
+          import com.getcapacitor.BridgeActivity;
+          public class MainActivity extends BridgeActivity {
+            @Override public void onCreate(Bundle b) {
+              registerPlugin(AppInstaller.class);
+              super.onCreate(b);
+              if (Build.VERSION.SDK_INT >= 23) {
+                Display d = getWindowManager().getDefaultDisplay();
+                Display.Mode cur = d.getMode();
+                int best = cur.getModeId(); float hz = cur.getRefreshRate();
+                for (Display.Mode m : d.getSupportedModes()) {
+                  if (m.getPhysicalWidth() == cur.getPhysicalWidth() && m.getPhysicalHeight() == cur.getPhysicalHeight() && m.getRefreshRate() > hz) { hz = m.getRefreshRate(); best = m.getModeId(); }
+                }
+                WindowManager.LayoutParams p = getWindow().getAttributes();
+                p.preferredDisplayModeId = best;
+                getWindow().setAttributes(p);
+              }
+            }
+          }
+          EOF
+      - name: In-app updater (one-tap install)
+        run: |
+          cp native/AppInstaller.java android/app/src/main/java/com/hostelledger/app/AppInstaller.java
+          sed -i 's#<application#<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <application#' android/app/src/main/AndroidManifest.xml
+      - name: Harden and sign
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          test -n "$KS_B64" && test -n "$KS_PASS" || { echo "Add the KEYSTORE_B64 and KEYSTORE_PASS secrets first"; exit 1; }
+          echo "$KS_B64" | base64 -d > "$GITHUB_WORKSPACE/release.jks"
+          sed -i 's/android:allowBackup="true"/android:allowBackup="false"/' android/app/src/main/AndroidManifest.xml
+          sed -i "s/versionCode 1/versionCode ${{ github.run_number }}/" android/app/build.gradle
+          cat >> android/app/build.gradle <<'EOF'
+          android {
+            signingConfigs { release { storeFile file(System.getenv('KS_FILE')); storePassword System.getenv('KS_PASS'); keyAlias 'hostel'; keyPassword System.getenv('KS_PASS') } }
+            buildTypes { release { signingConfig signingConfigs.release } }
+            lint { abortOnError false; checkReleaseBuilds false }
+          }
+          EOF
+      - name: Stamp version
+        run: |
+          sed -i "s/__BUILD__/${{ github.run_number }}/; s#__REPO__#${{ github.repository }}#" www/index.html
+          sed -i "s/versionName \"1.0\"/versionName \"1.0.${{ github.run_number }}\"/" android/app/build.gradle
       - run: npx cap sync android
-      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug
-      - uses: actions/upload-artifact@v4
+      - name: Build release APK
+        env:
+          KS_FILE: ${{ github.workspace }}/release.jks
+          KS_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: cd android && chmod +x gradlew && ./gradlew assembleRelease
+      - name: Name the APK
+        run: cp android/app/build/outputs/apk/release/app-release.apk Hostel-Ledger.apk
+      - uses: softprops/action-gh-release@v2
         with:
-          name: hostel-ledger-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          tag_name: v${{ github.run_number }}
+          name: Hostel Ledger v${{ github.run_number }}
+          files: Hostel-Ledger.apk
